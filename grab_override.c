@@ -203,12 +203,14 @@ static int active_window_bridge_enabled = 0;
 static int active_window_diag_requested = 0;
 static uint32_t active_window_ttl_ms = 5000;
 
+#define SD_ACTIVITY_WINDOW_MINUTES 5u
+
 static pthread_once_t activity_config_once = PTHREAD_ONCE_INIT;
 static int activity_bridge_enabled = 0;
 static int activity_profile_hook_enabled = 0; /* human-like event stream (keys/buttons/motion bursts) */
 static uint32_t activity_ttl_ms = 2000;   /* max age of a "fresh" activity stamp */
 static uint32_t activity_rate_ms = 1000;  /* min gap between synthesized events; also the poll-wait cap */
-static uint32_t activity_percent = 100;   /* chance that a calendar minute permits synthesis */
+static uint32_t activity_percent = 100;   /* chance that a calendar window permits synthesis */
 
 static int env_equals(const char *name, const char *expected) {
     const char *value = getenv(name);
@@ -1651,11 +1653,16 @@ static int activity_synth_q_tail = 0; /* push index */
 /* Descriptors handed to XNextEvent, keyed by cookie low byte so the matching
  * XGetEventData rebuilds the right raw event. */
 static sd_synth_desc_t activity_synth_deliver[256];
+/* Time Doctor resolves RawMotion to an absolute point with XQueryPointer and
+ * ignores moves whose Manhattan distance is <= 50. Keep this thread-local so
+ * only the query made while handling our synthetic cookie is adjusted. */
+static __thread int activity_synth_motion_query_pending = 0;
+static __thread uint32_t activity_synth_motion_point_sequence = 0;
 static uint32_t activity_rng_state = 0;
 static uint32_t activity_percent_rng_state = 0;
-static uint64_t activity_percent_minute_key = 0;
-static int activity_percent_minute_valid = 0;
-static int activity_percent_minute_allowed = 1;
+static uint64_t activity_percent_window_key = 0;
+static int activity_percent_window_valid = 0;
+static int activity_percent_window_allowed = 1;
 static uint64_t activity_next_gap_ms = 0;        /* jittered gap until next burst */
 /* Real raw-event server time, sampled so synthetic events share that clock. */
 static uint64_t activity_last_real_time = 0;
@@ -1688,8 +1695,8 @@ static int activity_q_pop_locked(sd_synth_desc_t *out) {
     return 1;
 }
 
-/* Independent xorshift32 stream for minute selection. Keeping it separate from
- * profile generation means burst shape cannot alter which minutes are chosen. */
+/* Independent xorshift32 stream for window selection. Keeping it separate from
+ * profile generation means burst shape cannot alter which windows are chosen. */
 static uint32_t activity_percent_rng_next_locked(void) {
     uint32_t x = activity_percent_rng_state;
     if (x == 0) {
@@ -1701,69 +1708,70 @@ static uint32_t activity_percent_rng_next_locked(void) {
     return activity_percent_rng_state;
 }
 
-static uint64_t activity_current_minute_key(void) {
+static uint64_t activity_current_window_key(void) {
     time_t now = time(NULL);
     return now == (time_t)-1
-               ? active_window_monotonic_ms() / 60000u
-               : (uint64_t)now / 60u;
+               ? active_window_monotonic_ms() / (SD_ACTIVITY_WINDOW_MINUTES * 60000u)
+               : (uint64_t)now / (SD_ACTIVITY_WINDOW_MINUTES * 60u);
 }
 
 /* Call under activity_synth_mutex. A synthetic event already reported as ready
  * must survive rollover until XNextEvent consumes it. */
-static int activity_update_minute_gate_locked(uint64_t minute_key, int *changed) {
+static int activity_update_window_gate_locked(uint64_t window_key, int *changed) {
     if (changed) *changed = 0;
-    if (!activity_percent_minute_valid || activity_percent_minute_key != minute_key) {
+    if (!activity_percent_window_valid || activity_percent_window_key != window_key) {
         if (activity_percent == 0) {
-            activity_percent_minute_allowed = 0;
+            activity_percent_window_allowed = 0;
         } else if (activity_percent == 100) {
-            activity_percent_minute_allowed = 1;
+            activity_percent_window_allowed = 1;
         } else {
-            activity_percent_minute_allowed =
+            activity_percent_window_allowed =
                 activity_percent_rng_next_locked() % 100u < activity_percent;
         }
-        activity_percent_minute_key = minute_key;
-        activity_percent_minute_valid = 1;
+        activity_percent_window_key = window_key;
+        activity_percent_window_valid = 1;
         if (changed) *changed = 1;
     }
 
-    if (!activity_percent_minute_allowed && !activity_synth_reported) {
+    if (!activity_percent_window_allowed && !activity_synth_reported) {
         activity_synth_pending = 0;
         activity_synth_q_head = activity_synth_q_tail;
     }
-    return activity_percent_minute_allowed;
+    return activity_percent_window_allowed;
 }
 
-static void activity_log_minute_gate(int changed, uint64_t minute_key, int allowed) {
+static void activity_log_window_gate(int changed, uint64_t window_key, int allowed) {
     if (changed && diag_xinput_enabled()) {
-        diag_logmsg("diag:activity minute=%llu percent=%u synth_allowed=%d",
-                    (unsigned long long)minute_key, activity_percent, allowed);
+        diag_logmsg("diag:activity window=%llu window_minutes=%u percent=%u synth_allowed=%d",
+                    (unsigned long long)window_key, SD_ACTIVITY_WINDOW_MINUTES,
+                    activity_percent, allowed);
     }
 }
 
-/* Choose once per wall-clock minute whether synthetic activity is allowed. */
-static int activity_minute_allows_synthesis(void) {
-    uint64_t minute_key;
+/* Choose once per wall-clock window whether synthetic activity is allowed. */
+static int activity_window_allows_synthesis(void) {
+    uint64_t window_key;
     int changed = 0;
     pthread_mutex_lock(&activity_synth_mutex);
-    minute_key = activity_current_minute_key();
-    int allowed = activity_update_minute_gate_locked(minute_key, &changed);
+    window_key = activity_current_window_key();
+    int allowed = activity_update_window_gate_locked(window_key, &changed);
     pthread_mutex_unlock(&activity_synth_mutex);
-    activity_log_minute_gate(changed, minute_key, allowed);
+    activity_log_window_gate(changed, window_key, allowed);
     return allowed;
 }
 
 /* Claim one queued event for the current drain. Already-reported work is kept
- * even across a minute boundary; unreported work still requires freshness and
- * an allowed minute. */
+ * even across a window boundary; unreported work still requires freshness and
+ * an allowed window. */
 static int activity_report_existing_synth(int fresh) {
     int profile = activity_profile_enabled();
-    uint64_t minute_key;
+    uint64_t window_key;
     int changed = 0;
     int report = 0;
 
     pthread_mutex_lock(&activity_synth_mutex);
-    minute_key = activity_current_minute_key();
-    int allowed = activity_update_minute_gate_locked(minute_key, &changed);
+    window_key = activity_current_window_key();
+    int allowed = activity_update_window_gate_locked(window_key, &changed);
     int pending = profile ? activity_q_count_locked() > 0 : activity_synth_pending;
     if (pending && activity_synth_reported) {
         report = 1;
@@ -1776,7 +1784,7 @@ static int activity_report_existing_synth(int fresh) {
     }
     pthread_mutex_unlock(&activity_synth_mutex);
 
-    activity_log_minute_gate(changed, minute_key, allowed);
+    activity_log_window_gate(changed, window_key, allowed);
     return report;
 }
 
@@ -2024,15 +2032,15 @@ static int activity_profile_should_emit(void) {
     pthread_mutex_unlock(&activity_cache_mutex);
     if (!fire) return 0;
 
-    uint64_t minute_key;
+    uint64_t window_key;
     int changed = 0;
     int allowed;
     int have_now = 0;
     int generated = 0;
     uint32_t gap = 0;
     pthread_mutex_lock(&activity_synth_mutex);
-    minute_key = activity_current_minute_key();
-    allowed = activity_update_minute_gate_locked(minute_key, &changed);
+    window_key = activity_current_window_key();
+    allowed = activity_update_window_gate_locked(window_key, &changed);
     if (allowed) {
         if (activity_q_count_locked() == 0) {
             activity_generate_burst_locked();
@@ -2048,7 +2056,7 @@ static int activity_profile_should_emit(void) {
         if (have_now) activity_synth_reported = 1;
     }
     pthread_mutex_unlock(&activity_synth_mutex);
-    activity_log_minute_gate(changed, minute_key, allowed);
+    activity_log_window_gate(changed, window_key, allowed);
     if (!have_now) return 0;
 
     if (generated) {
@@ -2065,7 +2073,7 @@ static int activity_profile_should_emit(void) {
 static int activity_should_fake_wakeup(void) {
     int fresh = activity_is_fresh();
     if (activity_report_existing_synth(fresh)) return 1;
-    if (!fresh || !activity_minute_allows_synthesis()) return 0;
+    if (!fresh || !activity_window_allows_synthesis()) return 0;
     if (activity_profile_enabled()) return activity_profile_should_emit();
 
     uint64_t now = active_window_monotonic_ms();
@@ -2079,18 +2087,18 @@ static int activity_should_fake_wakeup(void) {
     pthread_mutex_unlock(&activity_cache_mutex);
     if (!emit) return 0;
 
-    uint64_t minute_key;
+    uint64_t window_key;
     int changed = 0;
     int allowed;
     pthread_mutex_lock(&activity_synth_mutex);
-    minute_key = activity_current_minute_key();
-    allowed = activity_update_minute_gate_locked(minute_key, &changed);
+    window_key = activity_current_window_key();
+    allowed = activity_update_window_gate_locked(window_key, &changed);
     if (allowed) {
         activity_synth_pending = 1;
         activity_synth_reported = 1;
     }
     pthread_mutex_unlock(&activity_synth_mutex);
-    activity_log_minute_gate(changed, minute_key, allowed);
+    activity_log_window_gate(changed, window_key, allowed);
     return allowed;
 }
 
@@ -2667,6 +2675,7 @@ Bool XGetEventData(Display *display, XGenericEventCookie *cookie) {
         raw->sourceid = sourceid;
         raw->detail = have_desc ? d.detail : 0;
         raw->flags = have_desc ? d.flags : 0;
+        activity_synth_motion_query_pending = raw->evtype == XI_RawMotion;
         raw->valuators.mask_len = 0;
         raw->valuators.mask = NULL;
         raw->valuators.values = NULL;
@@ -2745,6 +2754,7 @@ Bool XGetEventData(Display *display, XGenericEventCookie *cookie) {
 void XFreeEventData(Display *display, XGenericEventCookie *cookie) {
     /* Free our fabricated cookie's data; real Xlib never saw it. */
     if (activity_enabled() && cookie_is_synthetic(cookie)) {
+        activity_synth_motion_query_pending = 0;
         if (cookie->data) {
             XIRawEvent *raw = (XIRawEvent *)cookie->data;
             free(raw->valuators.mask);
@@ -2927,12 +2937,25 @@ Bool XQueryPointer(Display *display, Window w, Window *root_return, Window *chil
                                         root_x_return, root_y_return, win_x_return,
                                         win_y_return, mask_return);
 
+    int synthetic_motion = 0;
+    if (result && activity_synth_motion_query_pending && activity_display_is_monitor(display)) {
+        activity_synth_motion_query_pending = 0;
+        unsigned int phase = activity_synth_motion_point_sequence++ % 17u;
+        int x_offset = ((int)(phase % 5u) - 2) * 64;
+        int y_offset = ((int)(phase / 5u) - 1) * 64;
+        if (root_x_return) *root_x_return += x_offset;
+        if (root_y_return) *root_y_return += y_offset;
+        if (win_x_return) *win_x_return += x_offset;
+        if (win_y_return) *win_y_return += y_offset;
+        synthetic_motion = 1;
+    }
+
     if (diag_xinput_enabled()) {
         unsigned int suppressed = 0;
         if (diag_rate_should_log(&diag_xquery_pointer_rate, 10, 1, &suppressed)) {
             char suppressed_buf[64] = "";
             if (suppressed > 0) snprintf(suppressed_buf, sizeof(suppressed_buf), " suppressed=%u", suppressed);
-            diag_logmsg("diag:xinput XQueryPointer window=0x%lx result=%d root=0x%lx child=0x%lx root_xy=%d,%d win_xy=%d,%d mask=0x%x%s",
+            diag_logmsg("diag:xinput XQueryPointer window=0x%lx result=%d root=0x%lx child=0x%lx root_xy=%d,%d win_xy=%d,%d mask=0x%x%s%s",
                         (unsigned long)w, result ? 1 : 0,
                         (unsigned long)(root_return ? *root_return : 0),
                         (unsigned long)(child_return ? *child_return : 0),
@@ -2941,6 +2964,7 @@ Bool XQueryPointer(Display *display, Window w, Window *root_return, Window *chil
                         win_x_return ? *win_x_return : 0,
                         win_y_return ? *win_y_return : 0,
                         mask_return ? *mask_return : 0,
+                        synthetic_motion ? " synthetic_motion=1" : "",
                         suppressed_buf);
         }
     }
@@ -3417,10 +3441,10 @@ static void init(void) {
     int screenshot_on = screenshot_enabled();
     int active_window_on = active_window_enabled();
     int activity_on = activity_enabled();
-    logmsg("=== grab_override.so loaded (screenshot=%s active_window=%s activity=%s activity_percent=%u) ===",
+    logmsg("=== grab_override.so loaded (screenshot=%s active_window=%s activity=%s activity_percent=%u activity_window_minutes=%u) ===",
            screenshot_on ? "on" : "off",
            active_window_on ? "on" : "off",
-           activity_on ? "on" : "off", activity_percent);
+           activity_on ? "on" : "off", activity_percent, SD_ACTIVITY_WINDOW_MINUTES);
 
     /* Empty epoll-registration slots must not match a real fd 0 (stdin). */
     for (int i = 0; i < SD_EPOLL_TABLE_SIZE; i++) {

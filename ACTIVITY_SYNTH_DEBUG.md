@@ -120,6 +120,42 @@ static int activity_report_synth_for_drain(Display *display) {
 `reconciled from table = 0`, `epoll registered = 0` — доставку обеспечил именно
 путь `XPending`/`XEventsQueued`, что подтверждает диагноз таймерного дренажа.
 
+### Вторая проблема — доставленный RawMotion отбрасывался правилами TD
+
+Статический анализ `libtimedoctor.so` показал полный путь события:
+
+- обработчик `RawMotion` в `0x270975` вызывает `XQueryPointer`, то есть TD
+  игнорирует synthetic valuator `dx/dy` и записывает фактический абсолютный
+  `QPoint`;
+- `MouseMovePointRule` в `0x276f40` вычисляет
+  `abs(oldX-newX)+abs(oldY-newY)` и пропускает событие только при значении
+  строго больше `0x32` (50);
+- `MouseMoveTimeRule` в `0x2770c0` дополнительно отбрасывает движения с
+  интервалом не более 50 мс;
+- агрегатор в `0x276ba0` вызывает `updateEvent` только после успешного
+  прохождения всех правил;
+- accepted move вызывает `haveMouseMove`, затем `haveActivity`; это не путь
+  `haveFakeMouseMove`/`haveFakeActivity`.
+
+Следовательно, прежний synthetic `RawMotion` при неподвижном X-серверном
+курсоре имел Manhattan distance `0` и не влиял на activity, хотя был виден в
+`XNextEvent`/`XGetEventData`. Особенно сильно это повреждало profile mode, где
+70% burst-ов выбирают motion.
+
+**Правка:** `XGetEventData` помечает в TLS обработку synthetic motion cookie,
+а следующий `XQueryPointer` только на monitor Display возвращает виртуальную
+точку на ограниченной сетке с шагом 64 пикселя. `XFreeEventData` сбрасывает
+маркер; реальный курсор X-сервера не перемещается.
+
+Проверка через Xlib harness:
+
+```text
+real=3848,583 first=3720,519 second=3784,519 final=3848,583 distance=64
+```
+
+Synthetic точки проходят порог `>50`, а следующий обычный query снова получает
+исходную реальную позицию.
+
 ## Как проверить после перезапуска TD
 
 1. Перезапустить Time Doctor (главный процесс должен подгрузить свежую `.so`;
@@ -130,7 +166,10 @@ static int activity_report_synth_for_drain(Display *display) {
    diag:activity synth evtype=RawMotion device=2 cookie=0x5d0000NN
    ```
    с растущим счётчиком cookie, примерно раз в `activity_rate_ms`.
-3. В самом Time Doctor активность при работе в нативных Wayland-окнах должна
+3. При `GRAB_OVERRIDE_DIAG=1` synthetic motion должен сопровождаться строкой
+   `XQueryPointer ... synthetic_motion=1`; соседние принятые точки должны
+   отличаться более чем на 50 по Manhattan distance.
+4. В самом Time Doctor активность при работе в нативных Wayland-окнах должна
    перестать сбрасываться в idle.
 
 ## Полезные команды диагностики

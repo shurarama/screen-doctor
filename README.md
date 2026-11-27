@@ -206,7 +206,7 @@ Important environment variables:
 - `GRAB_OVERRIDE_ACTIVE_WINDOW=1`: enable synthetic XCB active-window replies (starts the in-process D-Bus service).
 - `GRAB_OVERRIDE_ACTIVE_WINDOW_TTL_MS=5000`: active-window freshness threshold, default `5000`.
 - `GRAB_OVERRIDE_ACTIVITY=1`: enable the input-activity bridge (starts the in-process Wayland idle watcher and RawMotion synthesis).
-- `GRAB_OVERRIDE_ACTIVITY_PERCENT=100`: expected percentage of calendar minutes in which synthetic activity is allowed, default `100`.
+- `GRAB_OVERRIDE_ACTIVITY_PERCENT=100`: expected percentage of five-minute calendar windows in which synthetic activity is allowed, default `100`.
 
 Each hook is disabled by default unless its corresponding `GRAB_OVERRIDE_*` variable is set.
 
@@ -314,6 +314,7 @@ The bridge is entirely in-process (no helper, no state file):
 
 - A background thread inside `grab_override.so` opens its own Wayland connection and subscribes to `ext_idle_notifier_v1` (the input-idle variant on v2+, which reacts to real input and ignores idle-inhibitors). While the user is active it keeps an in-memory timestamp fresh. It records only the boolean fact that input occurred - never keycodes or coordinates. `libwayland-client` is loaded with `dlopen` at runtime, so the library keeps no build-time dependency on it and simply no-ops if Wayland is absent.
 - The synthesizer delivers `XI_RawMotion` at the layer where Time Doctor actually waits. Time Doctor does not block in `XNextEvent`; it integrates the raw-input X connection into its main event loop's `poll`/`ppoll` and drains via `XPending`/`XNextEvent` from a callback. So the library hooks `poll`/`ppoll` **scoped strictly to that one connection's file descriptor** (every other poll call in the process passes straight through): when the fd is quiet and the user is active, it marks the fd readable at most once per rate interval, and the `XPending`/`XNextEvent`/`XGetEventData` hooks then hand back one fabricated `RawMotion` cookie. `RawMotion` is used because it is side-effect-free: it cannot type or click anything. Real events are never suppressed - if genuine input arrives on the fd, it is delivered unchanged and no synthetic event is added.
+- Time Doctor resolves each `RawMotion` to an absolute point with `XQueryPointer` and only accepts a Manhattan distance greater than 50 pixels. While Time Doctor is handling a synthetic motion cookie, the `XQueryPointer` hook returns a bounded virtual point on a 64-pixel grid. This changes only the coordinates returned to that monitor query; the X server's real pointer is never moved or modified.
 
 If the compositor stops reporting input, the in-memory stamp goes stale within the TTL and synthesis stops - the bridge makes real activity *visible*, it does not fabricate activity that did not happen.
 
@@ -327,7 +328,7 @@ Tuning (optional):
 
 - `GRAB_OVERRIDE_ACTIVITY_TTL_MS` (default 2000): max age of a "fresh" activity stamp before synthesis stops.
 - `GRAB_OVERRIDE_ACTIVITY_RATE_MS` (default 1000): minimum gap between synthesized events; also the cap on the monitor connection's poll wait.
-- `GRAB_OVERRIDE_ACTIVITY_PERCENT` (integer `0..100`, default `100`): independently allows each wall-clock minute with the configured probability. For example, `80` means that each calendar minute is selected with an 80% probability; the observed ratio converges to 80% over time rather than enforcing an exact hourly quota. A selected minute still produces no synthetic events unless `activity_is_fresh()` confirms recent real Wayland input. `0` disables synthetic activity and `100` preserves the previous behavior; invalid or out-of-range values fall back to `100`. Real X11/XInput events are never suppressed, so Time Doctor's final percentage can exceed this target.
+- `GRAB_OVERRIDE_ACTIVITY_PERCENT` (integer `0..100`, default `100`): independently allows each fixed five-minute wall-clock window with the configured probability. For example, `80` means that each five-minute window is selected with an 80% probability; the observed ratio converges to 80% over time rather than enforcing an exact hourly quota. A selected window still produces no synthetic events unless `activity_is_fresh()` confirms recent real Wayland input. `0` disables synthetic activity and `100` preserves the previous behavior; invalid or out-of-range values fall back to `100`. Real X11/XInput events are never suppressed, so Time Doctor's final percentage can exceed this target.
 - `GRAB_OVERRIDE_ACTIVITY_PROFILE=1` (default off): shape the synthetic stream to resemble human input instead of a single bare RawMotion per interval. Emits weighted bursts — motion runs with real valuator (dx/dy) deltas, keystroke press/release pairs, and clicks/scrolls — restricted to the raw event classes the monitor actually subscribed to, with jittered gaps between bursts. Still gated on real compositor input (`activity_is_fresh()`); it never fabricates activity from nothing, and remains privacy-preserving (a plausible profile, not a replay of real keys/coordinates).
 
 Expected bridge diagnostics (with `GRAB_OVERRIDE_DIAG=1`):
@@ -336,7 +337,7 @@ Expected bridge diagnostics (with `GRAB_OVERRIDE_DIAG=1`):
 diag:activity wayland watching via get_input_idle_notification
 diag:activity monitor display=0x... fd=NN noted (raw-motion subscription)
 diag:activity state fresh=1 (in-process wayland watcher)
-diag:activity minute=29740035 percent=80 synth_allowed=1
+diag:activity window=5948007 window_minutes=5 percent=80 synth_allowed=1
 diag:activity synth evtype=RawMotion device=2 cookie=0x5d000003
 diag:xinput XNextEvent type=GenericEvent(35) extension=131 evtype=RawMotion(17) synthetic=1
 ```
